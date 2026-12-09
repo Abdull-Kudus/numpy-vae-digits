@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NumPy VAE · latent-space explorer</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #191919; --ink-2: #666666; --ink-3: #a3a19a; --line: #e3e1da;
+    --accent: #257de0; --accent-soft: #dbe9fa; --map-bg: #fbfaf7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { color-scheme: dark; --bg: #121212; --panel: #1b1b1b; --ink: #efefef; --ink-2: #9c9c9c; --ink-3: #5c5c5c;
+            --line: #2e2e2e; --accent: #338ced; --accent-soft: #1d3550; --map-bg: #161616; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .sub { color: var(--ink-2); margin: 0 0 22px; max-width: 70ch; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+  @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .map-wrap { position: relative; aspect-ratio: 1; width: 100%; touch-action: none; }
+  #map { width: 100%; height: 100%; display: block; border-radius: 8px; cursor: crosshair; background: var(--map-bg); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 12px; font-size: 13.5px; color: var(--ink-2); }
+  .toolbar label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  .chips { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 10px; }
+  .chip { font: inherit; font-size: 13px; font-variant-numeric: tabular-nums; width: 30px; height: 28px; border-radius: 6px;
+          border: 1px solid var(--line); background: var(--panel); color: var(--ink-2); cursor: pointer; }
+  .chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); margin: 0 0 8px; }
+  #out { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: 8px; border: 1px solid var(--line); display: block; }
+  .zread { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--ink-2); margin: 10px 0 14px; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  button.b { font: inherit; font-size: 14px; border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+             padding: 7px 12px; border-radius: 8px; cursor: pointer; }
+  button.b:hover { border-color: var(--ink-2); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .interp { margin-top: 20px; }
+  .interp-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 14px; color: var(--ink-2); margin-bottom: 12px; }
+  select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+  #strip { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; }
+  #strip canvas { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: 4px; border: 1px solid var(--line); }
+  footer { margin-top: 24px; color: var(--ink-2); font-size: 13.5px; }
+  footer p { margin: 6px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Latent-space explorer</h1>
+  <p class="sub">A variational autoencoder trained from scratch in NumPy squeezes each 8×8 digit into just two numbers, z₁ and z₂. Move over the map to decode any point. The small numerals are held-out test digits at the spot the encoder put them.</p>
+
+  <div class="grid">
+    <div class="card">
+      <div class="map-wrap"><canvas id="map" width="1040" height="1040" aria-label="2-D latent space; move the pointer to decode a point"></canvas></div>
+      <div class="toolbar">
+        <label><input type="checkbox" id="showPts" checked> Test digits</label>
+        <label><input type="checkbox" id="showGrid"> Decoded grid behind</label>
+        <span>Click to pin a point · drag to scrub</span>
+      </div>
+      <div class="chips" id="chips" aria-label="Highlight a digit class"></div>
+    </div>
+
+    <div class="card" aria-live="polite">
+      <p class="label">Decoder output</p>
+      <canvas id="out" width="8" height="8" aria-label="Decoded 8 by 8 digit"></canvas>
+      <div class="zread" id="zread">z = (0.00, 0.00)</div>
+      <div class="btns">
+        <button class="b primary" id="rand">Sample z ~ N(0, I)</button>
+        <button class="b" id="tour">Tour</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card interp">
+    <h2>Interpolate between two digits</h2>
+    <div class="interp-controls">
+      from <select id="from"></select> to <select id="to"></select>
+      <span>(straight line between the two classes' median latent codes)</span>
+    </div>
+    <div id="strip"></div>
+  </div>
+
+  <footer>
+    <p id="meta"></p>
+    <p>The decoder (2 → 128 → 256 → 64) runs in your browser in plain JavaScript, using weights exported from the NumPy training run. Training code, tests and results are in the repository README.</p>
+  </footer>
+</main>
+
+<script src="vae_model.js"></script>
+<script src="vae.js"></script>
+<script>
+(() => {
+  "use strict";
+  const M = window.VAE_MODEL;
+  const R = 3;                                  // map shows z in [-R, R]^2
+  const map = document.getElementById("map"), mctx = map.getContext("2d");
+  const out = document.getElementById("out"), octx = out.getContext("2d");
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const dark = () => matchMedia("(prefers-color-scheme: dark)").matches;
+
+  let z = [0, 0], pinned = null, highlight = null, touring = null;
+  const S = map.width;
+  const toPx = (v) => ((v + R) / (2 * R)) * S;
+  const toPy = (v) => ((R - v) / (2 * R)) * S;
+  const fromPx = (px) => (px / S) * 2 * R - R;
+  const fromPy = (py) => R - (py / S) * 2 * R;
+
+  // ---- decoded grid background (computed once per theme) ----------------
+  let gridImg = null;
+  function buildGrid() {
+    const n = 26, cell = 8, img = new ImageData(n * cell, n * cell);
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      const zz = [-R + (c + 0.5) * (2 * R / n), R - (r + 0.5) * (2 * R / n)];
+      const px = VAEJS.decode(M, zz);
+      for (let i = 0; i < 64; i++) {
+        const v = px[i], g = dark() ? Math.round(22 + v * 120) : Math.round(251 - v * 150);
+        const o = ((r * cell + (i >> 3)) * n * cell + c * cell + (i & 7)) * 4;
+        img.data[o] = img.data[o + 1] = img.data[o + 2] = g; img.data[o + 3] = 255;
+      }
+    }
+    const cv = document.createElement("canvas");
+    cv.width = cv.height = n * cell;
+    cv.getContext("2d").putImageData(img, 0, 0);
+    gridImg = cv;
+  }
+
+  // ---- drawing -------------------------------------------------------------
+  function drawMap() {
+    mctx.clearRect(0, 0, S, S);
+    if (document.getElementById("showGrid").checked) {
+      if (!gridImg) buildGrid();
+      mctx.imageSmoothingEnabled = false;
+      mctx.drawImage(gridImg, 0, 0, S, S);
+    }
+    // axes through the origin + unit circles of the prior
+    mctx.strokeStyle = css("--line"); mctx.lineWidth = 2;
+    mctx.beginPath(); mctx.moveTo(toPx(0), 0); mctx.lineTo(toPx(0), S); mctx.moveTo(0, toPy(0)); mctx.lineTo(S, toPy(0)); mctx.stroke();
+    mctx.setLineDash([6, 8]);
+    for (const rad of [1, 2]) { mctx.beginPath(); mctx.arc(toPx(0), toPy(0), rad / (2 * R) * S, 0, 2 * Math.PI); mctx.stroke(); }
+    mctx.setLineDash([]);
+    mctx.fillStyle = css("--ink-2"); mctx.font = "22px ui-sans-serif, system-ui";
+    mctx.fillText("1σ", toPx(0) + 1 / (2 * R) * S * 0.72 + 4, toPy(0) - 1 / (2 * R) * S * 0.72 - 4);
+    mctx.fillText("2σ", toPx(0) + 2 / (2 * R) * S * 0.72 + 4, toPy(0) - 2 / (2 * R) * S * 0.72 - 4);
+    mctx.fillText("z₁ →", S - 70, toPy(0) - 10);
+    mctx.fillText("↑ z₂", toPx(0) + 10, 30);
+
+    if (document.getElementById("showPts").checked) {
+      mctx.textAlign = "center"; mctx.textBaseline = "middle";
+      const P = M.points;
+      for (const pass of [0, 1]) {               // highlighted class drawn last, on top
+        for (let i = 0; i < P.y.length; i++) {
+          const isH = highlight === P.y[i];
+          if ((pass === 1) !== isH) continue;
+          mctx.font = isH ? "600 30px ui-sans-serif, system-ui" : "22px ui-sans-serif, system-ui";
+          mctx.fillStyle = highlight === null ? css("--ink-2") : isH ? css("--accent") : css("--ink-3");
+          mctx.globalAlpha = highlight === null ? 0.75 : isH ? 1 : 0.45;
+          mctx.fillText(String(P.y[i]), toPx(P.z[i][0]), toPy(P.z[i][1]));
+        }
+      }
+      mctx.globalAlpha = 1; mctx.textAlign = "start"; mctx.textBaseline = "alphabetic";
+    }
+    // cursor
+    const [cx, cy] = [toPx(z[0]), toPy(z[1])];
+    mctx.strokeStyle = css("--accent"); mctx.lineWidth = 3;
+    mctx.beginPath(); mctx.arc(cx, cy, 16, 0, 2 * Math.PI); mctx.stroke();
+    mctx.beginPath(); mctx.moveTo(cx - 26, cy); mctx.lineTo(cx - 8, cy); mctx.moveTo(cx + 8, cy); mctx.lineTo(cx + 26, cy);
+    mctx.moveTo(cx, cy - 26); mctx.lineTo(cx, cy - 8); mctx.moveTo(cx, cy + 8); mctx.lineTo(cx, cy + 26); mctx.stroke();
+    if (pinned) { mctx.fillStyle = css("--accent"); mctx.beginPath(); mctx.arc(toPx(pinned[0]), toPy(pinned[1]), 6, 0, 2 * Math.PI); mctx.fill(); }
+  }
+
+  function paintDigit(ctx, px) {
+    const img = ctx.createImageData(8, 8);
+    px.forEach((v, i) => {
+      const g = dark() ? Math.round(18 + v * 225) : Math.round(255 - v * 240);
+      img.data.set([g, g, g, 255], i * 4);
+    });
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function setZ(nz) {
+    z = nz;
+    paintDigit(octx, VAEJS.decode(M, z));
+    document.getElementById("zread").textContent = `z = (${z[0].toFixed(2)}, ${z[1].toFixed(2)})`;
+    drawMap();
+  }
+
+  // ---- interaction ---------------------------------------------------------
+  function evtZ(e) {
+    const r = map.getBoundingClientRect();
+    const zx = fromPx((e.clientX - r.left) * S / r.width), zy = fromPy((e.clientY - r.top) * S / r.height);
+    return [Math.max(-R, Math.min(R, zx)), Math.max(-R, Math.min(R, zy))];
+  }
+  let dragging = false;
+  map.addEventListener("pointerdown", (e) => { stopTour(); dragging = true; map.setPointerCapture(e.pointerId); pinned = evtZ(e); setZ(pinned); });
+  map.addEventListener("pointermove", (e) => { if (dragging) { pinned = evtZ(e); setZ(pinned); } else if (!pinned && !touring) setZ(evtZ(e)); });
+  map.addEventListener("pointerup", () => { dragging = false; });
+  map.addEventListener("pointerleave", () => { if (!pinned && !touring) setZ([0, 0]); });
+
+  // gaussian sample via Box-Muller
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+  document.getElementById("rand").addEventListener("click", () => { stopTour(); pinned = [gauss(), gauss()]; setZ(pinned); });
+
+  function stopTour() { if (touring) { cancelAnimationFrame(touring); touring = null; document.getElementById("tour").textContent = "Tour"; } }
+  document.getElementById("tour").addEventListener("click", () => {
+    if (touring) return stopTour();
+    pinned = null;
+    const t0 = performance.now();
+    document.getElementById("tour").textContent = "Stop";
+    const step = (t) => {                         // a slow rose curve through the populated region
+      const s = (t - t0) / 9000 * 2 * Math.PI;
+      const rad = 1.6 * Math.cos(2 * s) * 0.6 + 0.9;
+      setZ([rad * Math.cos(s), rad * Math.sin(s)]);
+      touring = requestAnimationFrame(step);
+    };
+    touring = requestAnimationFrame(step);
+  });
+
+  document.getElementById("showPts").addEventListener("change", drawMap);
+  document.getElementById("showGrid").addEventListener("change", drawMap);
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { gridImg = null; setZ(z); renderStrip(); });
+
+  // class highlight chips
+  const chips = document.getElementById("chips");
+  for (let d = 0; d < 10; d++) {
+    const b = document.createElement("button");
+    b.className = "chip"; b.textContent = d; b.setAttribute("aria-pressed", "false");
+    b.title = `Highlight test digits labelled ${d}`;
+    b.addEventListener("click", () => {
+      highlight = highlight === d ? null : d;
+      [...chips.children].forEach((c, i) => c.setAttribute("aria-pressed", String(i === highlight)));
+      drawMap();
+    });
+    chips.appendChild(b);
+  }
+
+  // ---- interpolation strip --------------------------------------------------
+  const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const centers = Array.from({ length: 10 }, (_, d) => {
+    const pts = M.points.z.filter((_, i) => M.points.y[i] === d);
+    return [median(pts.map((p) => p[0])), median(pts.map((p) => p[1]))];
+  });
+  const from = document.getElementById("from"), to = document.getElementById("to");
+  for (let d = 0; d < 10; d++) { from.add(new Option(d, d)); to.add(new Option(d, d)); }
+  from.value = 0; to.value = 6;
+  const strip = document.getElementById("strip");
+  const stripCtx = Array.from({ length: 10 }, () => {
+    const c = document.createElement("canvas"); c.width = c.height = 8; strip.appendChild(c); return c.getContext("2d");
+  });
+  function renderStrip() {
+    const a = centers[+from.value], b = centers[+to.value];
+    stripCtx.forEach((ctx, k) => {
+      const t = k / 9, zz = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+      paintDigit(ctx, VAEJS.decode(M, zz));
+      ctx.canvas.title = `t = ${t.toFixed(2)}, z = (${zz[0].toFixed(2)}, ${zz[1].toFixed(2)})`;
+    });
+  }
+  from.addEventListener("change", renderStrip);
+  to.addEventListener("change", renderStrip);
+
+  const m = M.meta || {};
+  document.getElementById("meta").textContent =
+    `${(m.params || 0).toLocaleString()} parameters · trained on ${m.n_train} digits · ` +
+    `held-out negative ELBO ${m.test_neg_elbo} nats per digit (reconstruction ${m.test_recon}, KL ${m.test_kl}).`;
+
+  setZ([0, 0]);
+  renderStrip();
+  window.__explorer = { setZ, centers };      // hook for scripts/check_page.py
+})();
+</script>
+</body>
+</html>
